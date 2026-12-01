@@ -1,8 +1,6 @@
 package ma.habous.mosquetv
 
 import android.annotation.SuppressLint
-import android.app.AlarmManager
-import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
@@ -18,8 +16,6 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
-import org.json.JSONObject
-import java.util.Calendar
 
 class MainActivity : AppCompatActivity() {
 
@@ -27,7 +23,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var audioManager: AudioManager
     private var focusRequest: AudioFocusRequest? = null
     private var prayerLockActive = false
-    private val appUrl = "https://ais-dev-v4uiorx65rju5vqfirnlqk-929108038361.europe-west2.run.app"
+    private val appUrl = "file:///android_asset/web/index.html"
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,13 +44,18 @@ class MainActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = false
             useWideViewPort = true
             loadWithOverviewMode = true
+            allowFileAccess = true
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = true
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = true
         }
 
         webView.addJavascriptInterface(AndroidTvBridge(), "AndroidTvBridge")
         webView.webViewClient = WebViewClient()
 
         val launchedForAdhan = intent?.getBooleanExtra("TRIGGER_ADHAN", false) == true
-        val startUrl = if (launchedForAdhan) "$appUrl/?adhanTrigger=1" else appUrl
+        val startUrl = if (launchedForAdhan) "$appUrl?adhanTrigger=1" else appUrl
         if (launchedForAdhan) {
             pauseOtherTvMediaApps()
             prayerLockActive = true
