@@ -1,17 +1,21 @@
 package ma.habous.mosquetv
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -23,7 +27,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var audioManager: AudioManager
     private var focusRequest: AudioFocusRequest? = null
     private var prayerLockActive = false
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var lastBackPressTime = 0L
+
     private val appUrl = "file:///android_asset/web/index.html"
+    private val FILE_CHOOSER_REQUEST_CODE = 1001
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -33,7 +41,13 @@ class MainActivity : AppCompatActivity() {
         wakeAndKeepTvScreenOn()
         hideSystemUI()
 
-        webView = WebView(this)
+        // جدولة مواقيت الأذان الاحتياطية من ملف assets مباشرة عند التشغيل
+        scheduleDefaultAssetsAlarms()
+
+        webView = WebView(this).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
         setContentView(webView)
 
         webView.settings.apply {
@@ -45,6 +59,7 @@ class MainActivity : AppCompatActivity() {
             useWideViewPort = true
             loadWithOverviewMode = true
             allowFileAccess = true
+            allowContentAccess = true
             @Suppress("DEPRECATION")
             allowFileAccessFromFileURLs = true
             @Suppress("DEPRECATION")
@@ -54,13 +69,63 @@ class MainActivity : AppCompatActivity() {
         webView.addJavascriptInterface(AndroidTvBridge(), "AndroidTvBridge")
         webView.webViewClient = WebViewClient()
 
+        // دعم رفع ملفات الصوت والصور المخصصة من داخل التطبيق
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                this@MainActivity.filePathCallback?.onReceiveValue(null)
+                this@MainActivity.filePathCallback = filePathCallback
+                return try {
+                    val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(intent, FILE_CHOOSER_REQUEST_CODE)
+                    true
+                } catch (e: Exception) {
+                    this@MainActivity.filePathCallback = null
+                    false
+                }
+            }
+        }
+
         val launchedForAdhan = intent?.getBooleanExtra("TRIGGER_ADHAN", false) == true
         val startUrl = if (launchedForAdhan) "$appUrl?adhanTrigger=1" else appUrl
         if (launchedForAdhan) {
             pauseOtherTvMediaApps()
             prayerLockActive = true
         }
+
         webView.loadUrl(startUrl)
+        webView.requestFocus()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == FILE_CHOOSER_REQUEST_CODE) {
+            val results = if (resultCode == Activity.RESULT_OK && data?.data != null) {
+                arrayOf(data.data!!)
+            } else {
+                null
+            }
+            filePathCallback?.onReceiveValue(results)
+            filePathCallback = null
+        }
+    }
+
+    private fun scheduleDefaultAssetsAlarms() {
+        try {
+            val prefs = getSharedPreferences("morocco_adhan_prefs", Context.MODE_PRIVATE)
+            val savedJson = prefs.getString("last_schedule_json", null)
+            val jsonToUse = savedJson ?: assets.open("tv-adhan-schedule.json").bufferedReader().use { it.readText() }
+            AdhanAlarmReceiver.scheduleAllFromJson(applicationContext, jsonToUse)
+        } catch (_: Exception) {
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -87,10 +152,6 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /**
-     * Immediately pauses YouTube, Netflix, IPTV, or any active Android TV media player
-     * by requesting exclusive transient AudioFocus and dispatching KEYCODE_MEDIA_PAUSE.
-     */
     private fun pauseOtherTvMediaApps() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val attrs = AudioAttributes.Builder()
@@ -111,14 +172,10 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Also send system MEDIA_PAUSE event for IPTV/video players that ignore AudioFocus
         audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
         audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
     }
 
-    /**
-     * Releases AudioFocus and returns control to the previous TV app once Adhan & Prayer finish.
-     */
     private fun releaseTvToPreviousApp() {
         prayerLockActive = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -134,16 +191,30 @@ class MainActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) hideSystemUI()
+        if (hasFocus) {
+            hideSystemUI()
+            webView.requestFocus()
+        }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        // Prevent accidental exit during Adhan & Prayer when lock mode is active
         if (prayerLockActive && (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_HOME)) {
             return true
         }
-        if (keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_SETTINGS) {
+        // فتح الإعدادات بزر Menu أو Settings أو Info
+        if (keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_SETTINGS || keyCode == KeyEvent.KEYCODE_INFO) {
             webView.evaluateJavascript("window.dispatchEvent(new KeyboardEvent('keydown', { key: 's' }))", null)
+            return true
+        }
+        // فتح الإعدادات بالضغط السريع مرتين على زر الرجوع (Back) لريموت Google TV
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            val now = System.currentTimeMillis()
+            if (now - lastBackPressTime < 600) {
+                webView.evaluateJavascript("window.dispatchEvent(new KeyboardEvent('keydown', { key: 's' }))", null)
+                lastBackPressTime = 0L
+                return true
+            }
+            lastBackPressTime = now
             return true
         }
         return super.onKeyDown(keyCode, event)
